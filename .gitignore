@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+
+# 生成文件
+result.json
+trades.csv
+
+# 数据文件（太大，不提交）
+data.csv
+
+# 优化归档目录（迭代历史）
+20*/
+
+# 临时文件
+*.txt
+*.log
+*.tmp
+
+# 环境变量（含 API Key）
+.env
+.env.*
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store

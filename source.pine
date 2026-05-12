@@ -1,0 +1,362 @@
+//@version=5
+indicator("肥猫云层穿梭机", overlay=true, max_labels_count=500, max_lines_count=100)
+
+// 1. 优化后的参数设置
+emaFast = input.int(8, "EMA快线周期", minval=2, maxval=100)
+emaMedium = input.int(34, "EMA中线周期", minval=5, maxval=200)
+emaSlow = input.int(89, "EMA慢线周期", minval=20, maxval=400)
+emaCloud = input.int(144, "EMA云层周期", minval=50, maxval=500)
+atrPeriod = input.int(14, "ATR周期")
+rsiPeriod = input.int(14, "RSI周期")
+macdFast = input.int(12, "MACD快线")
+macdSlow = input.int(26, "MACD慢线")
+macdSignal = input.int(9, "MACD信号线")
+cloudLookback = input.int(20, "云层厚度回溯周期", minval=5, maxval=100)
+volumeLookback = input.int(5, "成交量回溯周期", minval=2, maxval=50)
+
+// 优化后的信号参数
+atrMultiplier = input.float(1.5, "ATR距离倍数", minval=0.5, maxval=5.0, step=0.1)
+cloudExpansionThreshold = input.float(1.15, "云层扩张阈值", minval=1.01, maxval=10.0, step=0.05)
+cloudContractionThreshold = input.float(0.8, "云层收缩阈值", minval=0.01, maxval=0.95, step=0.05)
+volumeThreshold = input.float(1.1, "成交量阈值", minval=0.5, maxval=5.0, step=0.1)
+macdChangeThreshold = input.float(1.1, "MACD变化阈值", minval=1.01, maxval=5.0, step=0.05)
+
+// 风险管理参数
+riskRewardRatio = input.float(1.5, "风险回报比", minval=1.0, maxval=10.0, step=0.1)
+trailingStopMultiplier = input.float(2.0, "追踪止损ATR倍数", minval=1.0, maxval=4.0, step=0.1)
+partialTakeProfit = input.float(50.0, "部分止盈比例(%)", minval=25.0, maxval=75.0, step=5.0)
+
+// 显示设置
+showSignals = input.bool(true, "显示交易信号")
+showEntryLabels = input.bool(true, "显示进场标记")
+showExitLabels = input.bool(true, "显示出场标记")
+showStats = input.bool(true, "显示统计信息")
+enableAdvancedExit = input.bool(true, "启用高级出场逻辑")
+
+// 2. 指标计算（无重绘）
+ema8 = ta.ema(close, emaFast)
+ema34 = ta.ema(close, emaMedium)
+ema89 = ta.ema(close, emaSlow)
+ema144 = ta.ema(close, emaCloud)
+
+// 优化后的云层系统
+cloudThickness = math.abs(ema89 - ema144)
+avgCloudThickness = ta.sma(cloudThickness, cloudLookback)
+cloudState =
+  cloudThickness > avgCloudThickness * cloudExpansionThreshold ? "expansion" :
+  cloudThickness < avgCloudThickness * cloudContractionThreshold ? "contraction" : "neutral"
+
+// 指标计算
+atr = ta.atr(atrPeriod)
+rsi = ta.rsi(close, rsiPeriod)
+[macdLine, signalLine, histLine] = ta.macd(close, macdFast, macdSlow, macdSignal)
+
+// 成交量分析
+volAvg = ta.sma(volume, volumeLookback)
+volRatio = volAvg > 0 ? volume / volAvg : 1
+
+// 3. 优化后的信号条件
+// 趋势多单条件
+trendLongCond =
+  (cloudState == "expansion" or cloudState == "neutral") and
+  close > ema8 and ema8 > ema34 and ema34 > ema89 and
+  close > ema34 + atrMultiplier * atr and
+  volRatio > volumeThreshold and
+  histLine > histLine[1] * macdChangeThreshold
+
+// 趋势空单条件
+trendShortCond =
+  (cloudState == "expansion" or cloudState == "neutral") and
+  close < ema8 and ema8 < ema34 and ema34 < ema89 and
+  close < ema34 - atrMultiplier * atr and
+  volRatio > volumeThreshold and
+  histLine < histLine[1] / macdChangeThreshold
+
+// 震荡多单条件
+oscLongCond =
+  cloudState == "contraction" and
+  rsi < 50 and
+  close <= ema34 - atrMultiplier * atr and
+  (ta.crossover(ema8, ema34) or (ema8 > ema8[1] and close > close[1]))
+
+// 震荡空单条件
+oscShortCond =
+  cloudState == "contraction" and
+  rsi > 50 and
+  close >= ema34 + atrMultiplier * atr and
+  (ta.crossunder(ema8, ema34) or (ema8 < ema8[1] and close < close[1]))
+
+// 均值回归信号
+meanReversionLong =
+  rsi < 30 and
+  close < ema89 - 1.5 * atr and
+  close > close[1] and
+  volume > volAvg * 1.2
+
+meanReversionShort =
+  rsi > 70 and
+  close > ema89 + 1.5 * atr and
+  close < close[1] and
+  volume > volAvg * 1.2
+
+// 4. 高级出场逻辑
+var float longEntryPrice = na
+var float shortEntryPrice = na
+var float longStopLoss = na
+var float shortStopLoss = na
+var float longTakeProfit1 = na
+var float longTakeProfit2 = na
+var float shortTakeProfit1 = na
+var float shortTakeProfit2 = na
+var bool longPartialClosed = false
+var bool shortPartialClosed = false
+
+// 动态止损计算
+dynamicStopLoss(entryPrice, isLong) =>
+    if isLong
+        math.min(entryPrice - trailingStopMultiplier * atr, ema34)
+    else
+        math.max(entryPrice + trailingStopMultiplier * atr, ema34)
+
+// 5. 信号状态跟踪
+var string currentPosition = "none"
+var float entryPrice = na
+var int entryBar = na
+var float totalPnL = 0
+var int tradeCount = 0
+var int winTrades = 0
+var float maxDrawdown = 0
+var float peakPnL = 0
+
+// 6. 进场信号处理
+// 趋势多单
+if (trendLongCond or meanReversionLong) and currentPosition == "none"
+    currentPosition := "trendLong"
+    entryPrice := close
+    entryBar := bar_index
+    longEntryPrice := close
+    longStopLoss := dynamicStopLoss(close, true)
+    longTakeProfit1 := close + (close - longStopLoss) * riskRewardRatio * 0.6
+    longTakeProfit2 := close + (close - longStopLoss) * riskRewardRatio
+    longPartialClosed := false
+
+    if showEntryLabels
+        signalType = meanReversionLong ? "均值回归多" : "趋势多"
+        label.new(bar_index, low - atr, signalType + "\n" + str.tostring(close, "#.####") +
+                  "\nSL:" + str.tostring(longStopLoss, "#.####") +
+                  "\nTP:" + str.tostring(longTakeProfit2, "#.####"),
+                  color=color.green, style=label.style_label_up, textcolor=color.white, size=size.small)
+
+// 趋势空单
+if (trendShortCond or meanReversionShort) and currentPosition == "none"
+    currentPosition := "trendShort"
+    entryPrice := close
+    entryBar := bar_index
+    shortEntryPrice := close
+    shortStopLoss := dynamicStopLoss(close, false)
+    shortTakeProfit1 := close - (shortStopLoss - close) * riskRewardRatio * 0.6
+    shortTakeProfit2 := close - (shortStopLoss - close) * riskRewardRatio
+    shortPartialClosed := false
+
+    if showEntryLabels
+        signalType = meanReversionShort ? "均值回归空" : "趋势空"
+        label.new(bar_index, high + atr, signalType + "\n" + str.tostring(close, "#.####") +
+                  "\nSL:" + str.tostring(shortStopLoss, "#.####") +
+                  "\nTP:" + str.tostring(shortTakeProfit2, "#.####"),
+                  color=color.red, style=label.style_label_down, textcolor=color.white, size=size.small)
+
+// 震荡多单
+if oscLongCond and currentPosition == "none"
+    currentPosition := "oscLong"
+    entryPrice := close
+    entryBar := bar_index
+    longEntryPrice := close
+    longStopLoss := close - 1.5 * atr
+    longTakeProfit1 := close + 1.2 * atr
+    longTakeProfit2 := close + 2.0 * atr
+    longPartialClosed := false
+
+    if showEntryLabels
+        label.new(bar_index, low - atr, "震荡多\n" + str.tostring(close, "#.####") +
+                  "\nSL:" + str.tostring(longStopLoss, "#.####") +
+                  "\nTP:" + str.tostring(longTakeProfit2, "#.####"),
+                  color=color.blue, style=label.style_label_up, textcolor=color.white, size=size.small)
+
+// 震荡空单
+if oscShortCond and currentPosition == "none"
+    currentPosition := "oscShort"
+    entryPrice := close
+    entryBar := bar_index
+    shortEntryPrice := close
+    shortStopLoss := close + 1.5 * atr
+    shortTakeProfit1 := close - 1.2 * atr
+    shortTakeProfit2 := close - 2.0 * atr
+    shortPartialClosed := false
+
+    if showEntryLabels
+        label.new(bar_index, high + atr, "震荡空\n" + str.tostring(close, "#.####") +
+                  "\nSL:" + str.tostring(shortStopLoss, "#.####") +
+                  "\nTP:" + str.tostring(shortTakeProfit2, "#.####"),
+                  color=color.orange, style=label.style_label_down, textcolor=color.white, size=size.small)
+
+// 7. 高级出场逻辑
+// 多单出场
+if currentPosition == "trendLong" or currentPosition == "oscLong"
+    // 动态更新追踪止损
+    if enableAdvancedExit
+        newStopLoss = dynamicStopLoss(longEntryPrice, true)
+        if newStopLoss > longStopLoss
+            longStopLoss := newStopLoss
+
+    // 部分止盈
+    if not longPartialClosed and close >= longTakeProfit1
+        longPartialClosed := true
+        if showExitLabels
+            label.new(bar_index, high + atr*0.5, "部分止盈\n" + str.tostring(close, "#.####") +
+                      "\n" + str.tostring(partialTakeProfit, "#") + "% 平仓",
+                      color=color.yellow, style=label.style_label_down, textcolor=color.black, size=size.tiny)
+
+    // 完全出场条件
+    exitCondition = close <= longStopLoss or close >= longTakeProfit2 or
+                   (enableAdvancedExit and rsi > 75 and close < close[1])
+
+    if exitCondition
+        exitPrice = close
+        pnl = (exitPrice - entryPrice) * 100 / entryPrice
+        totalPnL += pnl
+        tradeCount += 1
+        if pnl > 0
+            winTrades += 1
+
+        // 更新最大回撤（防止除零）
+        if totalPnL > peakPnL
+            peakPnL := totalPnL
+        if peakPnL > 0
+            currentDrawdown = (peakPnL - totalPnL) / peakPnL * 100
+            if currentDrawdown > maxDrawdown
+                maxDrawdown := currentDrawdown
+
+        if showExitLabels
+            exitReason = close <= longStopLoss ? "止损" : close >= longTakeProfit2 ? "止盈" : "信号出场"
+            pnlColor = pnl > 0 ? color.green : color.red
+            pnlText = (pnl > 0 ? "W" : "L") + exitReason + "\n" + str.tostring(exitPrice, "#.####") +
+                      "\nP&L: " + str.tostring(pnl, "#.##") + "%"
+            label.new(bar_index, high + atr, pnlText, color=pnlColor, style=label.style_label_down, textcolor=color.white, size=size.small)
+
+            if not na(entryBar)
+                line.new(entryBar, entryPrice, bar_index, exitPrice, color=pnl > 0 ? color.green : color.red, width=2, style=line.style_solid)
+
+        // 重置状态
+        currentPosition := "none"
+        entryPrice := na
+        entryBar := na
+        longEntryPrice := na
+        longStopLoss := na
+        longTakeProfit1 := na
+        longTakeProfit2 := na
+        longPartialClosed := false
+
+// 空单出场（类似逻辑）
+if currentPosition == "trendShort" or currentPosition == "oscShort"
+    if enableAdvancedExit
+        newStopLoss = dynamicStopLoss(shortEntryPrice, false)
+        if newStopLoss < shortStopLoss
+            shortStopLoss := newStopLoss
+
+    if not shortPartialClosed and close <= shortTakeProfit1
+        shortPartialClosed := true
+        if showExitLabels
+            label.new(bar_index, low - atr*0.5, "部分止盈\n" + str.tostring(close, "#.####") +
+                      "\n" + str.tostring(partialTakeProfit, "#") + "% 平仓",
+                      color=color.yellow, style=label.style_label_up, textcolor=color.black, size=size.tiny)
+
+    exitCondition = close >= shortStopLoss or close <= shortTakeProfit2 or
+                   (enableAdvancedExit and rsi < 25 and close > close[1])
+
+    if exitCondition
+        exitPrice = close
+        pnl = (entryPrice - exitPrice) * 100 / entryPrice
+        totalPnL += pnl
+        tradeCount += 1
+        if pnl > 0
+            winTrades += 1
+
+        if totalPnL > peakPnL
+            peakPnL := totalPnL
+        if peakPnL > 0
+            currentDrawdown = (peakPnL - totalPnL) / peakPnL * 100
+            if currentDrawdown > maxDrawdown
+                maxDrawdown := currentDrawdown
+
+        if showExitLabels
+            exitReason = close >= shortStopLoss ? "止损" : close <= shortTakeProfit2 ? "止盈" : "信号出场"
+            pnlColor = pnl > 0 ? color.green : color.red
+            pnlText = (pnl > 0 ? "W" : "L") + exitReason + "\n" + str.tostring(exitPrice, "#.####") +
+                      "\nP&L: " + str.tostring(pnl, "#.##") + "%"
+            label.new(bar_index, low - atr, pnlText, color=pnlColor, style=label.style_label_up, textcolor=color.white, size=size.small)
+
+            if not na(entryBar)
+                line.new(entryBar, entryPrice, bar_index, exitPrice, color=pnl > 0 ? color.green : color.red, width=2, style=line.style_solid)
+
+        currentPosition := "none"
+        entryPrice := na
+        entryBar := na
+        shortEntryPrice := na
+        shortStopLoss := na
+        shortTakeProfit1 := na
+        shortTakeProfit2 := na
+        shortPartialClosed := false
+
+// 8. EMA线和云层
+plot(ema8, color=color.yellow, linewidth=1, title="EMA8")
+plot(ema34, color=color.blue, linewidth=2, title="EMA34")
+plot(ema89, color=color.red, linewidth=2, title="EMA89")
+plot(ema144, color=color.purple, linewidth=3, title="EMA144")
+
+ema89_plot = plot(ema89, color=color.new(color.red, 80), linewidth=1, display=display.none)
+ema144_plot = plot(ema144, color=color.new(color.purple, 80), linewidth=1, display=display.none)
+fill(ema89_plot, ema144_plot, color=ema89 > ema144 ? color.new(color.green, 90) : color.new(color.red, 90), title="云层")
+
+// 9. 信号箭头
+plotshape(showSignals and trendLongCond, title="趋势多单", style=shape.triangleup, location=location.belowbar, color=color.green, size=size.small)
+plotshape(showSignals and trendShortCond, title="趋势空单", style=shape.triangledown, location=location.abovebar, color=color.red, size=size.small)
+plotshape(showSignals and oscLongCond, title="震荡多单", style=shape.circle, location=location.belowbar, color=color.blue, size=size.small)
+plotshape(showSignals and oscShortCond, title="震荡空单", style=shape.circle, location=location.abovebar, color=color.orange, size=size.small)
+plotshape(showSignals and meanReversionLong, title="均值回归多单", style=shape.diamond, location=location.belowbar, color=color.lime, size=size.small)
+plotshape(showSignals and meanReversionShort, title="均值回归空单", style=shape.diamond, location=location.abovebar, color=color.fuchsia, size=size.small)
+
+// 10. 统计表格
+if barstate.islast and showStats
+    var table infoTable = table.new(position.top_right, 2, 5, bgcolor=color.black, border_width=1)
+
+    // 表头
+    table.cell(infoTable, 0, 0, "云层穿梭机", text_color=color.white, bgcolor=color.black)
+    table.cell(infoTable, 1, 0, "", text_color=color.white, bgcolor=color.black)
+
+    // 云层状态
+    table.cell(infoTable, 0, 1, "云层状态", text_color=color.white, bgcolor=color.black)
+    cloudStateChinese = cloudState == "expansion" ? "扩张" : cloudState == "contraction" ? "收缩" : "中性"
+    cloudColor = cloudState == "expansion" ? color.green : cloudState == "contraction" ? color.red : color.gray
+    table.cell(infoTable, 1, 1, cloudStateChinese, text_color=cloudColor, bgcolor=color.black)
+
+    // 当前RSI
+    table.cell(infoTable, 0, 2, "当前RSI", text_color=color.white, bgcolor=color.black)
+    rsiColor = rsi > 70 ? color.red : rsi < 30 ? color.green : color.white
+    table.cell(infoTable, 1, 2, str.tostring(rsi, "#.##"), text_color=rsiColor, bgcolor=color.black)
+
+    // 风险回报比
+    table.cell(infoTable, 0, 3, "风险回报比", text_color=color.white, bgcolor=color.black)
+    table.cell(infoTable, 1, 3, str.tostring(riskRewardRatio, "#.#") + ":1", text_color=color.blue, bgcolor=color.black)
+
+    // 模拟持仓
+    table.cell(infoTable, 0, 4, "模拟持仓", text_color=color.white, bgcolor=color.black)
+    positionText = currentPosition == "trendLong" ? "趋势多单" : currentPosition == "trendShort" ? "趋势空单" :
+                   currentPosition == "oscLong" ? "震荡多单" : currentPosition == "oscShort" ? "震荡空单" : "无"
+    positionColor = currentPosition != "none" ? color.yellow : color.gray
+    table.cell(infoTable, 1, 4, positionText, text_color=positionColor, bgcolor=color.black)
+
+// 11. 警报条件
+alertcondition(trendLongCond or meanReversionLong, title="多单信号", message="云层穿梭机：多单信号 at {{close}}")
+alertcondition(trendShortCond or meanReversionShort, title="空单信号", message="云层穿梭机：空单信号 at {{close}}")
+alertcondition(oscLongCond, title="震荡多单信号", message="云层穿梭机：震荡多单信号 at {{close}}")
+alertcondition(oscShortCond, title="震荡空单信号", message="云层穿梭机：震荡空单信号 at {{close}}")
